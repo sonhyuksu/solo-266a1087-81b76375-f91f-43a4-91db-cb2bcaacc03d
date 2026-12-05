@@ -10,7 +10,10 @@
 - 重建候选必须通过**一致性闸门**：所有在用手册都按最新正文编码、所有撤稿都移出候选后，才原子切换查询指针到新版。
 - 一次查询从编码搜索词到比对手册向量，全程持有同一个不可变 `IndexSnapshot`（绑定同一编码器与同一向量矩阵），切换中途不串版本。
 - 重建失败则任务标记 `failed`，在线指针从未切换，旧版继续服务；可 `POST /admin/upgrade/retry` 重试。
-- 提供 Docker Compose、可运行的 Python/curl 示例和完整 pytest 自测（含重建中改稿、撤稿、查询跨切换、失败重试、并发收敛）。
+- **首条命中追踪（watch）**：用搜索词开始追踪并拿到游标；补查带原搜索词与游标，按索引
+  实际上线顺序返回首条命中的身份变化（文档编号 / 修订号变化、首条出现或消失）与各自快照
+  编号，换走又换回逐条列全；游标落后超过 8 次发布、服务重启 / reset 后报游标过期。
+- 提供 Docker Compose、可运行的 Python/curl 示例和完整 pytest 自测（含重建中改稿、撤稿、查询跨切换、失败重试、并发收敛、追踪游标生命周期）。
 
 ---
 
@@ -51,8 +54,13 @@ python3 examples/api_demo.py
 # 或指定地址：
 BASE_URL=http://127.0.0.1:8080 python3 examples/api_demo.py
 
+# 首条命中追踪端到端示例（开始追踪 -> 改稿/撤稿/恢复 -> 补查 -> 409/422/410 -> 重新追踪）
+python3 examples/tracking_demo.py
+
 # curl 分步 walkthrough（同样覆盖改稿/撤稿/暂停闸门/失败重试）
 bash examples/api_demo.sh
+# 追踪能力的 curl walkthrough
+bash examples/tracking_demo.sh
 ```
 
 手工 curl 速查：
@@ -99,6 +107,69 @@ curl -s -X POST http://127.0.0.1:8080/admin/upgrade/retry
 }
 ```
 
+### 3.1 首条命中追踪（watch）
+
+值班台隔几轮索引更新才刷一次推荐，因此提供“开始追踪 + 带游标补查”：
+
+```bash
+# 1) 用搜索词开始追踪：返回受理时刻在线快照上的当前首条命中与不透明游标
+curl -s -X POST http://127.0.0.1:8080/api/tracking \
+  -H 'Content-Type: application/json' \
+  -d '{"query":"数据库慢查询 EXPLAIN 联合索引"}' | python3 -m json.tool
+
+# 2) 期间索引照常上线（改稿 / 撤稿 / 恢复 / 换版都会发布新快照），无需等待任何补查
+curl -s -X PUT http://127.0.0.1:8080/api/docs/runbook-db-slow \
+  -H 'Content-Type: application/json' -d '{"body":"……最新正文……"}'
+
+# 3) 补查必须带原搜索词与上一次返回的游标：
+#    按索引实际上线顺序返回游标之后首条命中的身份变化与各自快照编号，并返回新游标
+curl -s -X POST http://127.0.0.1:8080/api/tracking/check \
+  -H 'Content-Type: application/json' \
+  -d '{"query":"数据库慢查询 EXPLAIN 联合索引","cursor":"trk-00000001-xxxxxxxxxxxxxxxx"}' \
+  | python3 -m json.tool
+```
+
+补查响应示例（`changes` 严格按 `publication_seq` 升序，每条带该次上线的快照编号）：
+
+```json
+{
+  "query": "数据库慢查询 EXPLAIN 联合索引",
+  "cursor": "trk-00000001-新游标",
+  "epoch": 1,
+  "checked_through_publication_seq": 3,
+  "checked_through_snapshot_id": "snap-769d9282eaf0",
+  "change_count": 3,
+  "changes": [
+    {"type": "revision_changed", "publication_seq": 1, "snapshot_id": "snap-...",
+     "encoder_version": "v1", "doc_id": "runbook-db-slow", "revision": 2,
+     "previous_doc_id": "runbook-db-slow", "previous_revision": 1, "score": 0.51},
+    {"type": "hit_changed", "publication_seq": 2, "snapshot_id": "snap-...",
+     "encoder_version": "v1", "doc_id": "runbook-cpu-high", "revision": 1,
+     "previous_doc_id": "runbook-db-slow", "previous_revision": 2, "score": 0.09},
+    {"type": "hit_changed", "publication_seq": 3, "snapshot_id": "snap-...",
+     "encoder_version": "v1", "doc_id": "runbook-db-slow", "revision": 4,
+     "previous_doc_id": "runbook-cpu-high", "previous_revision": 1, "score": 0.51}
+  ],
+  "first_hit": {"doc_id": "runbook-db-slow", "title": "数据库慢查询优化", "revision": 4, "score": 0.51},
+  "lag_publications": 0,
+  "expires_after_lag": 8
+}
+```
+
+语义与约定：
+
+- **只记身份变化**：`revision_changed`（同一文档修订号变化）、`hit_changed`（文档编号
+  变化，含换走又换回，逐条列全不合并）、`appeared`（空索引后首条出现）、
+  `disappeared`（撤空后首条消失）。仅分数变化、文档编号与修订号都不变时**不产生事件**。
+- **截至受理时在线快照**：每次补查重放游标之后到受理时刻为止的全部在线快照，
+  响应返回轮换后的新游标；旧游标立即作废。
+- **游标过期**：游标落后在线发布 **超过 8 次**（落后恰好 8 次仍可补查）、服务进程重启、
+  或 `POST /admin/reset` 后，补查返回 `410 cursor_expired`，用同一搜索词重新开始追踪即可。
+- **其它错误**：复用已轮换的旧游标 → `409 cursor_superseded`（响应中给出当前有效游标）；
+  补查搜索词与开始追踪时不一致 → `422 query_mismatch`。
+- **不阻塞写路径**：快照发布时只做一次 O(1) 的引用登记，评分在补查时才对不可变快照
+  惰性计算，因此普通检索、改稿、撤稿、换版都不需要等待补查评分。
+
 ## 4. 在线换编码器的一致性协议（实现要点）
 
 代码在 `app/`：
@@ -112,6 +183,7 @@ curl -s -X POST http://127.0.0.1:8080/admin/upgrade/retry
 | `app/controls.py` | 自测/演示控制面：故障注入（`fail_next`/`fail_always`）、逐篇延迟、编码点/切换前暂停闸门 |
 | `app/jobs.py` | 重建任务状态机与结构化日志 |
 | `app/manager.py` | 升级管理器：后台重建、追平循环、一致性闸门、原子切换、失败保留旧版、重试 |
+| `app/tracking.py` | 首条命中追踪：在线发布历史、游标生命周期、按上线顺序重放身份变化、过期判定 |
 | `app/main.py` | FastAPI 路由与依赖组装（`create_app()` 工厂，测试可隔离实例） |
 | `app/schemas.py` | Pydantic 请求/响应模型 |
 
@@ -158,8 +230,7 @@ PYTHONPATH=. .venv/bin/python -m pytest tests -v
   跨维度向量不可相乘。
 - `test_store_and_snapshot.py`：CRUD/revision/seq、撤稿幂等、快照一致性视图、
   事件幂等、6 线程并发提交。
-- `test_upgrade_lifecycle.py`（任务要求的四个场景）：
-  - `test_edit_and_retract_during_rebuild_then_v2_takes_over`：
+- `test_upgrade_lifecycle.py`（任务要求的四个场景）：  - `test_edit_and_retract_during_rebuild_then_v2_takes_over`：
     用暂停闸门确定性地把重建停在编码阶段 → API 改稿（写入唯一标记
     `OPS-ZL-7788-TEST`）+ 撤稿 `runbook-cert-expiry` → 断言切换前 v1 查询
     已命中新稿（revision=2）且撤稿不在结果中 → 放行 → 任务成功、v2 接管、
@@ -179,6 +250,16 @@ PYTHONPATH=. .venv/bin/python -m pytest tests -v
     **完全一致**（`allclose`），并再做一次 v2→v1 反向切换收敛验证。
 - `test_delivery_artifacts.py`：Dockerfile / Compose / 示例 / README / 脚本齐全，
   Compose YAML 可解析且包含单 worker 与端口映射。
+- `test_tracking.py`（首条命中追踪，16 个用例）：
+  - 开始追踪返回当前首条与游标；无变化补查、游标轮换、旧游标复用 409、
+    搜索词不一致 422、未知游标 410。
+  - 同文档修订号变化（`revision_changed`）、撤稿/恢复驱动的换走又换回
+    （两条 `hit_changed` 逐条列全、身份链连贯、快照编号各异）。
+  - 非首条手册改稿与仅分数变化不产生事件；撤空索引触发 `disappeared`、
+    恢复触发 `appeared`。
+  - 编码器换版本身是一次发布、补查截至 v2 快照、换版后的修订在 v2 上被观察到。
+  - 落后恰好 8 次发布仍可补查、第 9 次发布后 410；reset 后全部游标作废、序号归零。
+  - 3 写线程 + 3 补查线程并发无异常且发布序号单调；同一游标并发补查恰有一个赢家。
 
 ### 运行时故障注入控制面（也可手工演练失败重试）
 
@@ -215,6 +296,8 @@ curl -s -X POST http://127.0.0.1:8080/admin/test/controls \
 | POST | `/api/docs/{id}/restore` | 恢复（重新在用） |
 | POST | `/api/search` | 检索 `{query, top_k?}` |
 | GET | `/api/search?q=...&top_k=...` | 检索（curl 友好） |
+| POST | `/api/tracking` | 开始追踪 `{query}` → 201 当前首条命中 + 不透明游标 |
+| POST | `/api/tracking/check` | 带原搜索词与游标补查 → 上线顺序的首条变化 + 新游标 |
 | POST | `/admin/upgrade` | 发起升级 `{target:"v1"\|"v2", reason?}` → 202 任务 |
 | POST | `/admin/upgrade/retry` | 重试最近目标 |
 | GET | `/admin/upgrade` | 当前快照 + 最近任务与历史 + 控制面状态 |
@@ -224,7 +307,9 @@ curl -s -X POST http://127.0.0.1:8080/admin/test/controls \
 | POST | `/admin/test/controls/release` | 释放重建暂停闸门 |
 
 错误约定：文档不存在 → 404；枚举非法 → 422；升级进行中再次发起 → 409；
-未知编码器（程序化路径）→ 400。
+未知编码器（程序化路径）→ 400。追踪接口：游标过期（落后 >8 次发布 / 重启 / reset）→ 410
+`cursor_expired`；复用已轮换游标 → 409 `cursor_superseded`；补查搜索词不一致 → 422
+`query_mismatch`。
 
 ## 7. 已实现 / 实测 / 未完成项
 
@@ -238,8 +323,12 @@ curl -s -X POST http://127.0.0.1:8080/admin/test/controls \
   查询钉住不可变快照，保证单次查询编码器与索引同源。
 - 重建期间增量维护当前在线索引，新查询反映已提交变动；切换不丢更新（revision 幂等守卫）。
 - 重建失败保留旧版、任务日志与错误原因、可重试；支持故障注入与暂停闸门用于确定性自测。
+- 首条命中追踪（`app/tracking.py` + `/api/tracking`、`/api/tracking/check`）：
+  在线发布历史（改稿/撤稿/换版均登记）、游标一次性轮换、按上线顺序重放首条身份变化
+  （文档编号/修订号变化、出现/消失）、落后 >8 次发布或重启/reset 报 410 过期。
 - Dockerfile + docker-compose.yml（健康检查、非 root、单 worker、固定依赖）、
   `examples/api_demo.py`（stdlib 端到端）与 `examples/api_demo.sh`（curl walkthrough）、
+  `examples/tracking_demo.py` / `examples/tracking_demo.sh`（追踪能力端到端）、
   `scripts/run_selftest.sh`、完整 pytest。
 
 **已实测（本交付环境，Python 3.11.2 + 独立 venv：numpy 2.4.6 / fastapi 0.165.1 /
@@ -247,8 +336,11 @@ uvicorn 0.55.0 / httpx 0.29 / pytest 9）**
 
 - `pytest tests` 全绿：编码器确定性与检索质量、存储/快照语义、
   重建中改稿、重建中撤稿、查询跨切换并发与快照钉住、编码点/闸门点失败后重试、
-  持续写入下 v1→v2 与 v2→v1 收敛且快照与文档库逐篇一致、交付物与 Compose 解析。
-- 用真实 uvicorn 启动服务并跑通 `examples/api_demo.py` 端到端流程（见交付说明中的运行记录）。
+  持续写入下 v1→v2 与 v2→v1 收敛且快照与文档库逐篇一致、追踪游标全生命周期与并发、
+  交付物与 Compose 解析（共 49 个用例）。
+- 用真实 uvicorn 启动服务并跑通 `examples/api_demo.py`、`examples/tracking_demo.py`
+  与 `examples/tracking_demo.sh` 端到端流程；并手工验证了 v1→v2 换版后追踪补查
+  截至 v2 快照、以及进程重启后旧游标返回 410（见交付说明中的运行记录）。
 - 13 条精选中文运维查询在两套编码器下 top-1 均为正确手册；重建自测标记短语
   （`OPS-ZL-7788-TEST` / `重建自测标记 专线分机 8899`）在改稿后两版均把目标手册排第一。
 
@@ -261,6 +353,7 @@ uvicorn 0.55.0 / httpx 0.29 / pytest 9）**
   无分词器、无 GPU），擅长关键词/短语重叠；不是语义向量模型，对同义改写
   （如“磁盘满了” vs “磁盘使用率超过 90%”）的泛化有限。
 - 状态全部在进程内存：容器重启后回到内置 8 篇样例（改稿/撤稿不持久化）；
+  追踪游标与发布历史也是进程内存态，重启后旧游标统一按 410 过期处理、需重新开始追踪；
   单实例单 worker 是切换协议成立的前提，未做跨进程/多副本索引同步。
 - 文档写入没有乐观锁/并发编辑合并（最后提交者胜）；这是演示服务的边界，
   一致性协议保证的是“已提交状态”在切换点被完整编码与查询可见。

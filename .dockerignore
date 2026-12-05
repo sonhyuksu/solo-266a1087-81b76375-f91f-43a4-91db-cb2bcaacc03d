@@ -2,6 +2,7 @@
 .gitignore
 .venv
 .venv-*
+.pylibs
 .build
 __pycache__
 **/__pycache__

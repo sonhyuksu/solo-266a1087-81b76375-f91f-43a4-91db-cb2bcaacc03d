@@ -133,3 +133,67 @@ class HealthOut(BaseModel):
     encoder_dim: int
     doc_count: int
     time: float
+
+
+# ---------------------------------------------------------------------------
+# 首条命中追踪（watch）
+# ---------------------------------------------------------------------------
+
+
+class TrackStartRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=500, description="要追踪的搜索词")
+
+
+class TrackCheckRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=500, description="开始追踪时使用的原搜索词")
+    cursor: str = Field(min_length=1, max_length=200, description="上一次响应返回的不透明游标")
+
+
+class TrackedHitOut(BaseModel):
+    """某份快照下搜索词的首条命中；无命中（空索引）时为 null。"""
+
+    doc_id: str
+    title: str
+    revision: int
+    score: float
+
+
+class TrackChangeOut(BaseModel):
+    """一次补查窗口内，首条命中身份在某次索引上线时的变化记录。"""
+
+    # appeared=首条出现；disappeared=首条消失；hit_changed=文档编号变化；
+    # revision_changed=同一文档修订号变化。仅分数变化不记录。
+    type: Literal["appeared", "disappeared", "hit_changed", "revision_changed"]
+    publication_seq: int
+    snapshot_id: str
+    encoder_version: str
+    doc_id: str | None
+    title: str | None
+    revision: int | None
+    previous_doc_id: str | None
+    previous_revision: int | None
+    score: float | None
+
+
+class TrackStartResponse(BaseModel):
+    query: str
+    cursor: str
+    epoch: int
+    publication_seq: int
+    snapshot_id: str
+    encoder_version: str
+    first_hit: TrackedHitOut | None
+    expires_after_lag: int
+
+
+class TrackCheckResponse(BaseModel):
+    query: str
+    cursor: str
+    epoch: int
+    checked_through_publication_seq: int
+    checked_through_snapshot_id: str
+    change_count: int
+    changes: list[TrackChangeOut]
+    first_hit: TrackedHitOut | None
+    lag_publications: int
+    expires_after_lag: int

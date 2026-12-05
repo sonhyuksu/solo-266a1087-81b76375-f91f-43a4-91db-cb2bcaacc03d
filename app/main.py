@@ -31,11 +31,16 @@ from .schemas import (
     HealthOut,
     SearchRequest,
     SearchResponse,
+    TrackCheckRequest,
+    TrackCheckResponse,
+    TrackStartRequest,
+    TrackStartResponse,
     UpgradeRequest,
     UpgradeStatusOut,
 )
 from .seed import SEED_DOCS
 from .store import DocumentNotFound, DocumentStore
+from .tracking import CursorExpired, CursorSuperseded, TrackingError, TrackingQueryMismatch
 
 logging.basicConfig(
     level=logging.INFO,
@@ -85,6 +90,36 @@ def create_app() -> FastAPI:
     async def _value_error(_request: Request, exc: ValueError):
         return JSONResponse(status_code=400, content={"detail": str(exc)})
 
+    # -- 追踪异常 -> HTTP 状态码（游标过期 410 / 游标已轮换 409 / 搜索词不符 422） ----
+
+    @app.exception_handler(CursorExpired)
+    async def _cursor_expired(_request: Request, exc: CursorExpired):
+        return JSONResponse(
+            status_code=410,
+            content={"code": exc.code, "detail": str(exc)},
+        )
+
+    @app.exception_handler(CursorSuperseded)
+    async def _cursor_superseded(_request: Request, exc: CursorSuperseded):
+        return JSONResponse(
+            status_code=409,
+            content={"code": exc.code, "detail": str(exc)},
+        )
+
+    @app.exception_handler(TrackingQueryMismatch)
+    async def _tracking_query_mismatch(_request: Request, exc: TrackingQueryMismatch):
+        return JSONResponse(
+            status_code=422,
+            content={"code": exc.code, "detail": str(exc)},
+        )
+
+    @app.exception_handler(TrackingError)
+    async def _tracking_error(_request: Request, exc: TrackingError):
+        return JSONResponse(
+            status_code=400,
+            content={"code": exc.code, "detail": str(exc)},
+        )
+
     # -- 基础 ---------------------------------------------------------------
 
     @app.get("/", tags=["meta"])
@@ -103,6 +138,8 @@ def create_app() -> FastAPI:
                 "restore": "POST /api/docs/{doc_id}/restore",
                 "search_post": "POST /api/search",
                 "search_get": "GET /api/search?q=...",
+                "tracking_start": "POST /api/tracking",
+                "tracking_check": "POST /api/tracking/check",
                 "upgrade": "POST /admin/upgrade",
                 "retry": "POST /admin/upgrade/retry",
                 "upgrade_status": "GET /admin/upgrade",
@@ -206,6 +243,26 @@ def create_app() -> FastAPI:
         top_k: int = Query(default=5, ge=1, le=20),
     ) -> SearchResponse:
         return _search_response(q, top_k)
+
+    # -- 首条命中追踪：开始追踪 / 带游标补查 -------------------------------
+    #
+    # 值班台隔几轮索引更新才刷新一次手册推荐：
+    # * POST /api/tracking 用搜索词开始追踪，返回当前首条命中与游标；
+    # * POST /api/tracking/check 带原搜索词与游标补查，按索引实际上线顺序
+    #   返回游标之后首条命中的身份变化（文档编号/修订号变化、首条出现/消失）
+    #   与各自快照编号，截至受理时的在线快照并返回新游标；
+    # * 游标落后超过 8 次发布、服务重启 / reset 后 -> 410 cursor_expired，
+    #   可重新开始追踪。
+
+    @app.post("/api/tracking", response_model=TrackStartResponse, status_code=201, tags=["tracking"])
+    def start_tracking(payload: TrackStartRequest) -> TrackStartResponse:
+        return TrackStartResponse(**manager.start_tracking(payload.query))
+
+    @app.post("/api/tracking/check", response_model=TrackCheckResponse, tags=["tracking"])
+    def check_tracking(payload: TrackCheckRequest) -> TrackCheckResponse:
+        return TrackCheckResponse(
+            **manager.check_tracking(payload.query, payload.cursor)
+        )
 
     # -- 运维：编码器升级 ----------------------------------------------------
 

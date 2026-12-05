@@ -35,6 +35,7 @@ from .encoders import EncoderRegistry, UnknownEncoderError
 from .index import IndexSnapshot, RebuildCandidate
 from .jobs import JOB_SUCCEEDED, RebuildJob, UpgradeInProgress
 from .store import DocumentStore, MutationEvent
+from .tracking import TrackingService
 
 logger = logging.getLogger("manual_search.manager")
 
@@ -81,6 +82,9 @@ class UpgradeManager:
         self._jobs: list[RebuildJob] = []
         self._latest_job: RebuildJob | None = None
 
+        # 首条命中追踪：登记在线发布历史（发布只 O(1) 登记，评分在补查时惰性计算）。
+        self.tracking = TrackingService(self)
+
         # 文档提交 -> 当前在线索引的增量维护。
         store.add_listener(self._on_store_event)
 
@@ -98,6 +102,14 @@ class UpgradeManager:
         hits = snapshot.search(query, top_k)
         took_ms = (time.perf_counter() - started) * 1000.0
         return SearchOutcome(query=query, hits=hits, snapshot=snapshot, took_ms=took_ms)
+
+    # -- 首条命中追踪（开始 / 带游标补查） -----------------------------------
+
+    def start_tracking(self, query: str) -> dict:
+        return self.tracking.start_tracking(query)
+
+    def check_tracking(self, query: str, cursor: str) -> dict:
+        return self.tracking.check_tracking(query, cursor)
 
     def status(self) -> dict:
         snap = self._serving
@@ -120,6 +132,8 @@ class UpgradeManager:
             updated = current.apply_event(event)
             if updated is not current:
                 self._serving = updated
+                # 新快照真正上线才登记一次发布；revision 守卫跳过的幂等事件不计数。
+                self.tracking.publish(updated)
 
     # -- 升级发起 -----------------------------------------------------------
 
@@ -169,10 +183,12 @@ class UpgradeManager:
             self._serving = IndexSnapshot.from_view(
                 self.registry.get("v1"), self.store.snapshot()
             )
+        # reset 推进追踪纪元、作废全部游标，并从 seq=0 重新播种发布历史。
+        self.tracking.reset(self._serving)
         with self._job_lock:
             self._jobs.clear()
             self._latest_job = None
-        logger.info("服务状态已 reset：文档库恢复内置样例，在线版本 v1")
+        logger.info("服务状态已 reset：文档库恢复内置样例，在线版本 v1，追踪游标全部作废")
         return self.status()
 
     @staticmethod
@@ -319,6 +335,8 @@ class UpgradeManager:
             with self._serving_lock:
                 old_snapshot = self._serving
                 self._serving = new_snapshot
+            # 换版上线也是一次索引发布，追踪游标同样可以观察到它。
+            self.tracking.publish(new_snapshot)
 
         job.set_progress(
             cutover_seq=view.seq,

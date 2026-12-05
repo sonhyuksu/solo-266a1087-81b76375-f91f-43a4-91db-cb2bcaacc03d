@@ -23,8 +23,12 @@ def test_required_delivery_files_exist():
         "app/index.py",
         "app/manager.py",
         "app/controls.py",
+        "app/tracking.py",
+        "app/schemas.py",
         "examples/api_demo.py",
         "examples/api_demo.sh",
+        "examples/tracking_demo.py",
+        "examples/tracking_demo.sh",
         "scripts/run_selftest.sh",
     ]:
         assert (ROOT / rel).exists(), f"缺少交付文件 {rel}"
@@ -80,5 +84,17 @@ def test_readme_documents_required_scenarios():
         "重试",
         "同一版本",
         "自测",
+        "追踪",
+        "游标",
+        "/api/tracking",
     ]:
         assert keyword in readme, f"README 缺少关键词：{keyword}"
+
+
+def test_tracking_demo_uses_stdlib_and_covers_lifecycle():
+    demo = (ROOT / "examples" / "tracking_demo.py").read_text(encoding="utf-8")
+    assert "urllib" in demo  # 仅标准库
+    for path in ["/api/tracking", "/api/tracking/check", "/admin/reset"]:
+        assert path in demo
+    for code in ["409", "422", "410"]:  # 游标轮换 / 搜索词不符 / 游标过期
+        assert code in demo

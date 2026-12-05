@@ -9,6 +9,7 @@ __pycache__/
 # Virtual environments / local bootstrap
 .venv/
 .venv-*/
+.pylibs/
 .build/
 get-pip.py
 
